@@ -40,4 +40,81 @@
   <progress id="bar" hidden max="100" value="0"></progress>
   <button id="retry" hidden>重新打开</button>
 </main>
-</body></html>
+<script>
+(() => {
+  const status = document.getElementById('status');
+  const retry = document.getElementById('retry');
+  const bar = document.getElementById('bar');
+  const title = document.querySelector('h1');
+  retry.onclick = () => location.reload();
+  addEventListener('hashchange', () => location.reload());
+  const code = /^#([abcd])\.([A-Za-z0-9_-]{43})$/.exec(location.hash);
+  if (!code) return;
+  const [, id, secret] = code;
+  if (!window.crypto || !window.crypto.subtle) {
+    status.textContent = '请用 Safari 或 Chrome 打开完整链接。';
+    return;
+  }
+  const releases = {"a":{"version":"ac712664a00d386d","size":8249542,"chunkSize":786432},"b":{"version":"9aaa641af832ad52","size":4371338,"chunkSize":786432},"c":{"version":"c83be3cf5cd5b30f","size":5290122,"chunkSize":786432},"d":{"version":"54953b6dcf8aaa69","size":4125945,"chunkSize":786432}};
+  async function load() {
+    bar.hidden = false;
+    status.textContent = '正在拆开礼物…';
+    const raw = Uint8Array.from(atob(secret.replace(/-/g,'+').replace(/_/g,'/')+'='), c=>c.charCodeAt(0));
+    const key = await crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['decrypt']);
+    const {version, size, chunkSize} = releases[id];
+    const count = Math.ceil(size / chunkSize);
+    const data = new Uint8Array(size);
+    let next = 0, loaded = 0;
+    const download = async () => {
+      while (next < count) {
+        const n = next++;
+        const path = './files/'+id+'-'+version+'-'+n+'.bin';
+        const start = n * chunkSize;
+        const expected = Math.min(size-start,chunkSize);
+        for (let attempt = 0; attempt < 4; ++attempt) {
+          const request = new AbortController();
+          const timeout = setTimeout(() => request.abort(), 30000);
+          try {
+            const response = await fetch(path, {
+              cache:attempt ? 'reload' : 'force-cache',
+              credentials:'omit', signal:request.signal
+            });
+            if (!response.ok) throw Error('Download');
+            const part = new Uint8Array(await response.arrayBuffer());
+            if (part.length !== expected) throw Error('Incomplete');
+            data.set(part,start);
+            loaded += expected;
+            bar.value = Math.floor(loaded / size * 98);
+            status.textContent = '正在拆开礼物… '+bar.value+'%';
+            break;
+          } catch(error) {
+            if (attempt === 3) throw error;
+            status.textContent = '网络有点慢，正在重试…';
+            await new Promise(done => setTimeout(done, 600*(attempt+1)));
+          } finally {
+            clearTimeout(timeout);
+          }
+        }
+      }
+    };
+    await Promise.all([download(), download(), download()]);
+    const unlocked = await crypto.subtle.decrypt({
+      name:'AES-GCM',iv:data.subarray(0,12),additionalData:new TextEncoder().encode(id)
+    }, key, data.subarray(12));
+    bar.value=100;
+    const html = new TextDecoder().decode(unlocked);
+    document.open();
+    document.write(html);
+    document.close();
+    addEventListener('hashchange', () => location.reload());
+  }
+  load().catch(error => {
+    bar.hidden=true;
+    title.textContent='还没打开礼物';
+    status.textContent=error.name==='OperationError' ? '请重新扫描原来的二维码。' : '下载中断了，请检查网络后再试。';
+    retry.hidden=false;
+  });
+})();
+</script>
+</body>
+</html>
