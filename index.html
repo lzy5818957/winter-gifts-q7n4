@@ -64,43 +64,119 @@
     const {version, size, chunkSize} = releases[id];
     const count = Math.ceil(size / chunkSize);
     const data = new Uint8Array(size);
-    let next = 0, loaded = 0;
-    const download = async () => {
-      while (next < count) {
-        const n = next++;
-        const path = './files/'+id+'-'+version+'-'+n+'.bin';
-        const start = n * chunkSize;
-        const expected = Math.min(size-start,chunkSize);
-        for (let attempt = 0; attempt < 4; ++attempt) {
-          const request = new AbortController();
-          const timeout = setTimeout(() => request.abort(), 30000);
-          try {
-            const response = await fetch(path, {
-              cache:attempt ? 'reload' : 'force-cache',
-              credentials:'omit', signal:request.signal
-            });
-            if (!response.ok) throw Error('Download');
-            const part = new Uint8Array(await response.arrayBuffer());
-            if (part.length !== expected) throw Error('Incomplete');
-            data.set(part,start);
-            loaded += expected;
-            bar.value = Math.floor(loaded / size * 98);
-            status.textContent = '正在拆开礼物… '+bar.value+'%';
-            break;
-          } catch(error) {
-            if (attempt === 3) throw error;
-            status.textContent = '网络有点慢，正在重试…';
-            await new Promise(done => setTimeout(done, 600*(attempt+1)));
-          } finally {
-            clearTimeout(timeout);
+    let next = 0, stopped = false;
+    const positions = Array(count).fill(0);
+    // Keep only encrypted segments. Storage failure is non-fatal, including in private tabs.
+    const cacheID = 'winter-2026-'+id;
+    let db;
+    function transaction(mode, action) {
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction('parts', mode);
+        const req = action(tx.objectStore('parts'));
+        tx.oncomplete = () => resolve(req.result);
+        tx.onabort = () => reject(tx.error);
+      });
+    }
+    try {
+      db = await new Promise((resolve,reject) => {
+        const req = indexedDB.open(cacheID,1);
+        req.onupgradeneeded = () => req.result.createObjectStore('parts');
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = req.onblocked = () => reject();
+        setTimeout(reject,2000);
+      });
+      if(await transaction('readonly', t=>t.get('version')) !== version) {
+        await transaction('readwrite', t=>{ t.clear(); return t.put(version,'version'); });
+      }
+    } catch (_) { db = null; }
+    function progress() {
+      if (stopped) return;
+      const loaded = positions.reduce((a,b)=>a+b,0);
+      bar.value = Math.floor(loaded / size * 98);
+      status.textContent = '正在拆开礼物… '+bar.value+'%';
+    }
+    async function getPart(n) {
+      const path = './files/'+id+'-'+version+'-'+n+'.bin';
+      const start = n * chunkSize;
+      const expected = Math.min(size-start,chunkSize);
+      if (db) {
+        try {
+          const old = await transaction('readonly', t=>t.get(path));
+          if (old && old.length === expected) {
+            data.set(old,start);
+            positions[n] = expected;
+            progress();
+            return;
           }
+        } catch (_) {}
+      }
+      for (let attempt = 0; attempt < 4 && !stopped; ++attempt) {
+        const request = new AbortController();
+        let timeout;
+        const watchdog = () => {
+          clearTimeout(timeout);
+          timeout = setTimeout(() => request.abort(), 20000);
+        };
+        try {
+          watchdog();
+          const partial = positions[n];
+          const response = await fetch(path, {
+            cache:attempt ? 'reload' : 'force-cache',
+            headers:partial ? { Range:'bytes='+partial+'-' } : {},
+            credentials:'omit', signal:request.signal
+          });
+          if (response.status === 200) positions[n] = 0;
+          else if (response.status !== 206 ||
+            response.headers.get('Content-Range') !== 'bytes '+partial+'-'+(expected-1)+'/'+expected) {
+            positions[n] = 0;
+            throw Error('Download');
+          }
+          const append = part => {
+            if (positions[n]+part.length > expected) {
+              positions[n]=0;
+              throw Error('Invalid length');
+            }
+            data.set(part,start+positions[n]);
+            positions[n] += part.length;
+            progress();
+          };
+          if(response.body && response.body.getReader) {
+            const reader = response.body.getReader();
+            while (positions[n] < expected) {
+              const {value,done} = await reader.read();
+              if(done) break;
+              append(value);
+              watchdog();
+            }
+          } else {
+            append(new Uint8Array(await response.arrayBuffer()));
+          }
+          if (positions[n] !== expected) throw Error('Incomplete');
+          clearTimeout(timeout);
+          if (db) {
+            try { await transaction('readwrite',t=>t.put(data.slice(start,start+expected),path)); } catch (_) {}
+          }
+          return;
+        } catch(error) {
+          if (attempt === 3) { stopped=true; throw error; }
+          if(!stopped) status.textContent = '网络有点慢，正在重试… '+bar.value+'%';
+          await new Promise(done => setTimeout(done, 600*(attempt+1)));
+        } finally {
+          clearTimeout(timeout);
         }
       }
-    };
-    await Promise.all([download(), download(), download()]);
+    }
+    async function download() {
+      while (!stopped && next < count) await getPart(next++);
+    }
+    await Promise.all(Array.from({length:Math.min(5,count)},download));
     const unlocked = await crypto.subtle.decrypt({
       name:'AES-GCM',iv:data.subarray(0,12),additionalData:new TextEncoder().encode(id)
-    }, key, data.subarray(12));
+    }, key, data.subarray(12)).catch(e => {
+      if(db) transaction('readwrite',t=>t.clear()).catch(()=>{});
+      throw e;
+    });
+    if (db) db.close();
     bar.value=100;
     const html = new TextDecoder().decode(unlocked);
     document.open();
