@@ -22,7 +22,15 @@
  const {version,count,size}={"version":"10e77ee26e3c7086005e","count":14,"size":10527170}
  const root=new URL('./',location.href).href
  const cacheName='gift-'+location.pathname.split('/').filter(Boolean).slice(-1)[0]
- let vault=null,done=0,stopped=false
+ let vault=null,stopped=false
+ const received=new Uint32Array(count)
+ function progress(){
+  if(stopped)return
+  const bytes=received.reduce((sum,n)=>sum+n,0)
+  const pc=Math.min(99,Math.floor(bytes/size*100))
+  $('bar').style.width=pc+'%'
+  $('status').textContent=pc+'%　·　请横屏游玩'
+ }
  try{
   const key=await crypto.subtle.importKey('raw',Uint8Array.from(atob(hash.replace(/-/g,'+').replace(/_/g,'/')+'='),s=>s.charCodeAt(0)),{name:'AES-GCM'},false,['decrypt'])
   try{vault=await caches.open(cacheName)}catch{}
@@ -30,18 +38,41 @@
   async function load(i){
    const url=root+version+'-'+i+'.bin'
    const unpack=bytes=>crypto.subtle.decrypt({name:'AES-GCM',iv:bytes.slice(0,12),additionalData:new TextEncoder().encode(version+'/'+i+'/'+count)},key,bytes.subarray(12))
+   const expected=Math.min(786432,size-i*786432)+28
    let clean
    if(vault)try{
      const saved=await vault.match(url)
-     if(saved)clean=await unpack(new Uint8Array(await saved.arrayBuffer()))
+     if(saved){clean=await unpack(new Uint8Array(await saved.arrayBuffer()));received[i]=expected;progress()}
    }catch{}
    if(!clean){
+    let pos=0
+    const bytes=new Uint8Array(expected)
     for(let retry=0;retry<4&&!stopped;retry++){
-     const cc=new AbortController(),timer=setTimeout(()=>cc.abort(),26000)
+     const cc=new AbortController()
+     let timer
+     const watchdog=()=>{clearTimeout(timer);timer=setTimeout(()=>cc.abort(),30000)}
      try{
-      const res=await fetch(url,{cache:'no-store',credentials:'omit',signal:cc.signal})
-      if(!res.ok)throw Error()
-      const bytes=new Uint8Array(await res.arrayBuffer())
+      watchdog()
+      const headers=pos?{Range:'bytes='+pos+'-'}:{}
+      const res=await fetch(url,{headers,cache:retry?'reload':'force-cache',credentials:'omit',signal:cc.signal})
+      if(res.status===200)pos=0
+      else if(res.status!==206||res.headers.get('Content-Range')!=='bytes '+pos+'-'+(expected-1)+'/'+expected){
+       pos=0;throw Error()
+      }
+      function push(value){
+       if(value.length+pos>expected){pos=0;throw Error()}
+       bytes.set(value,pos);pos+=value.length;received[i]=pos;progress();watchdog()
+      }
+      if(res.body&&res.body.getReader){
+       const reader=res.body.getReader()
+       while(pos<expected){
+        const part=await reader.read()
+        if(part.done)break
+        push(part.value)
+       }
+      }else push(new Uint8Array(await res.arrayBuffer()))
+      if(pos!==expected)throw Error()
+      clearTimeout(timer)
       clean=await unpack(bytes)
       if(vault)try{await vault.put(url,new Response(bytes))}catch{}
       break
@@ -53,19 +84,18 @@
    }
    if(stopped)return
    parts[i]=new Uint8Array(clean)
-   const pc=Math.round(++done/count*100)
-   $('bar').style.width=pc+'%';$('status').textContent=pc+'%　·　请横屏游玩'
+
   }
-  await load(0)
   if(vault&&'serviceWorker' in navigator){
    navigator.serviceWorker.register('./offline.js',{scope:'./'}).catch(()=>{})
   }
-  let next=1
+  let next=0
   async function worker(){while(!stopped&&next<count)await load(next++)}
   await Promise.all(Array.from({length:5},worker))
   const data=new Uint8Array(size)
   let offset=0;for(let i=0;i<count;i++){data.set(parts[i],offset);offset+=parts[i].length;parts[i]=null}
   if(offset!==size)throw Error()
+  $('bar').style.width='100%'
   const game=new TextDecoder().decode(data)
   document.open();document.write(game);document.close()
  }catch(e){
