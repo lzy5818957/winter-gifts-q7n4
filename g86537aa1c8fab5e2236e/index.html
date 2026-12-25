@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex,nofollow,noarchive,noimageindex">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'self'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; worker-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<link rel="icon" href="data:,">
+<title>打开专属礼物</title>
+<style>
+:root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;display:grid;place-items:center;min-height:100vh;min-height:100dvh;font-family:system-ui,sans-serif;text-align:center;background:radial-gradient(ellipse at 45% 36%,#16455a,#071728 75%);color:#ffeabb}article{width:min(82vw,430px)}b{font-size:48px;color:#ffc65b;display:inline-block;animation:p 1s ease-in-out infinite alternate}@keyframes p{to{transform:scale(.8);opacity:.65}}h1{font-size:25px;letter-spacing:2px}.rail{height:8px;background:#081b28;border-radius:10px;overflow:hidden}#bar{height:100%;width:1%;background:linear-gradient(90deg,#f88829,#ffd484);transition:width .25s}p{font-size:16px;line-height:1.65;color:#fff}button{border:none;border-radius:30px;padding:12px 30px;color:#4d2b14;font-weight:700;background:#ffbf59;font-size:18px}
+</style></head><body>
+<article><b>✦</b><h1 id="label">正在打开礼物</h1><div class="rail"><div id="bar"></div></div><p id="status" role="status">准备好后请横屏玩</p><button id="retry" hidden>重新加载</button></article>
+<script>
+(async function(){
+ const $=id=>document.getElementById(id),hash=location.hash.slice(1)
+ function fail(title,note,retry=false){$('label').textContent=title;$('status').textContent=note;$('retry').hidden=!retry}
+ $('retry').onclick=()=>location.reload()
+ if (!/^[\w-]{43}$/.test(hash))return fail('专属礼物','请扫描原始二维码或打开收到的完整链接。')
+ if (!window.crypto||!crypto.subtle||!window.TextDecoder)return fail('请用系统浏览器打开','请用浏览器打开完整链接。')
+ const {version,count,size}={"version":"10e77ee26e3c7086005e","count":14,"size":10527170}
+ const root=new URL('./',location.href).href
+ const cacheName='gift-'+location.pathname.split('/').filter(Boolean).slice(-1)[0]
+ let vault=null,done=0,stopped=false
+ try{
+  const key=await crypto.subtle.importKey('raw',Uint8Array.from(atob(hash.replace(/-/g,'+').replace(/_/g,'/')+'='),s=>s.charCodeAt(0)),{name:'AES-GCM'},false,['decrypt'])
+  try{vault=await caches.open(cacheName)}catch{}
+  const parts=new Array(count)
+  async function load(i){
+   const url=root+version+'-'+i+'.bin'
+   const unpack=bytes=>crypto.subtle.decrypt({name:'AES-GCM',iv:bytes.slice(0,12),additionalData:new TextEncoder().encode(version+'/'+i+'/'+count)},key,bytes.subarray(12))
+   let clean
+   if(vault)try{
+     const saved=await vault.match(url)
+     if(saved)clean=await unpack(new Uint8Array(await saved.arrayBuffer()))
+   }catch{}
+   if(!clean){
+    for(let retry=0;retry<4&&!stopped;retry++){
+     const cc=new AbortController(),timer=setTimeout(()=>cc.abort(),26000)
+     try{
+      const res=await fetch(url,{cache:'no-store',credentials:'omit',signal:cc.signal})
+      if(!res.ok)throw Error()
+      const bytes=new Uint8Array(await res.arrayBuffer())
+      clean=await unpack(bytes)
+      if(vault)try{await vault.put(url,new Response(bytes))}catch{}
+      break
+     }catch(e){
+      if(retry===3||e.name==='OperationError')throw e
+      await new Promise(r=>setTimeout(r,650*(retry+1)))
+     }finally{clearTimeout(timer)}
+    }
+   }
+   if(stopped)return
+   parts[i]=new Uint8Array(clean)
+   const pc=Math.round(++done/count*100)
+   $('bar').style.width=pc+'%';$('status').textContent=pc+'%　·　请横屏游玩'
+  }
+  await load(0)
+  if(vault&&'serviceWorker' in navigator){
+   navigator.serviceWorker.register('./offline.js',{scope:'./'}).catch(()=>{})
+  }
+  let next=1
+  async function worker(){while(!stopped&&next<count)await load(next++)}
+  await Promise.all(Array.from({length:5},worker))
+  const data=new Uint8Array(size)
+  let offset=0;for(let i=0;i<count;i++){data.set(parts[i],offset);offset+=parts[i].length;parts[i]=null}
+  if(offset!==size)throw Error()
+  const game=new TextDecoder().decode(data)
+  document.open();document.write(game);document.close()
+ }catch(e){
+  stopped=true
+  fail('暂时无法打开',e.name==='OperationError'?'请重新识别原始二维码。':'请检查网络，或在浏览器中打开完整链接。',true)
+ }
+})()
+</script></body></html>
